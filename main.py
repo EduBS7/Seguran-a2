@@ -1,61 +1,58 @@
+import os
+from datetime import datetime
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from routers import auth
-from dotenv import load_load #p carregar variaveis de ambiente
-import os
+from dotenv import load_dotenv
 
-#defesa:RNF-05,RNF-08.sobe as variaveis do arquivo .env q o prof pediu e cracha se faltar algo vital
+# 1. Carrega as variáveis do .env ANTES de qualquer outra coisa
+load_dotenv()
+
+# 2. Trava de segurança: impede o sistema de ligar se não achar a senha do banco
 if not os.getenv("DB_CONNECTION_STRING"):
-    print("ERRO CRÍTICO: DB_CONNECTION_STRING ausente no .env")
-    #exit(1)
+    raise RuntimeError("ERRO CRÍTICO: DB_CONNECTION_STRING ausente no .env")
 
-#defesa:RNF-16.versao na raiz
+# 3. Importa as rotas DEPOIS que o ambiente já está carregado
+from routers import auth
+
+# 4. Inicia a aplicação
 app = FastAPI(title="Sistema de Assinaturas", version="1.0", docs_url="/api/v1/docs")
 
-#inclui o ficheiro de rotas de autenticacao q criamos
+# 5. Conecta o arquivo auth.py que está dentro da pasta routers
 app.include_router(auth.router)
 
-#defesa:REQ-31,REQ-32,REQ-33,REQ-34,REQ-35,REQ-36.cors hardcore
+# ---------- PROTEÇÃO CORS ----------
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://front-oficial.com"], #nunca colocar asterisco
+    allow_origins=["https://front-oficial.com"], 
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-CSRF-Token"],
-    max_age=86400 #guarda preflight cache p n torrar cpu
+    max_age=86400 
 )
 
+# ---------- HTTP SECURITY HEADERS ----------
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
-    #adiciona os escudos nas respostas q saem pro frontend
     response = await call_next(request)
-    #defesa:REQ-37.csp rigido p visualizador de pdfs nao executar exploit xss
     response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'"
-    #defesa:REQ-38.forca encriptacao htps p ngm cheirar os jwts na placa d rede
     response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains; preload"
-    #defesa:REQ-39.mata clickjacking
     response.headers["X-Frame-Options"] = "DENY"
-    #defesa:REQ-40.mata MIME-sniffing
     response.headers["X-Content-Type-Options"] = "nosniff"
-    #defesa:REQ-41.protege as urls
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    #defesa:REQ-42.barra as permissoes de hardware
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-    #defesa:REQ-43.n deixa o pdf ou token vazar pro disco rigido no cache do chrome
     response.headers["Cache-Control"] = "no-store"
-    response.headers["X-XSS-Protection"] = "0" #REQ-44
+    response.headers["X-XSS-Protection"] = "0" 
     return response
 
-#defesa:RNF-12,RNF-13,RNF-14,RNF-15.Padronizacao obrigatoria de todas as falhas num json unificado
+# ---------- PADRONIZAÇÃO DE ERROS ----------
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    #aqui a gnt limpa os erros feios e solta o formato limpo (code, message, timestamp) sem vazar a stack trace de sql pro hacker
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={
             "code": "SYS_001",
             "message": "Ocorreu um erro interno no servidor.",
-            "timestamp": __import__('datetime').datetime.utcnow().isoformat()
+            "timestamp": datetime.utcnow().isoformat()
         }
     )

@@ -3,7 +3,7 @@ from pydantic import BaseModel
 from security_engine import SecurityEngine
 import uuid
 from datetime import datetime, timedelta
-
+import jwt
 router = APIRouter(prefix="/api/v1/auth")
 sec = SecurityEngine()
 
@@ -65,15 +65,24 @@ def refresh_token_endpoint(request: Request, response: Response):
 
 @router.post("/logout")
 def logout_endpoint(request: Request, response: Response):
-    #pega o JWT q ta no header
     auth_header = request.headers.get("Authorization")
+    
     if auth_header:
-        token = auth_header.split(" ")[1]
-        payload = jwt.decode(token, options={"verify_signature": False}) #descodifica so p pegar os dados
-        
-        #defesa:REQ-21.pega o JTI(id do token) e o EXP e injeta na tabela DenylistToken.
-        #o middleware interceptara as prox chamadas e se o JTI tiver na denylist, ele bloqueia msm se a assinatura tiver valida
-        
-    #defesa:REQ-23.vai no banco e seta is_revoked=True na RefreshSession dele
-    response.delete_cookie("refresh_token") #limpa o cookie
+        try:
+            token = auth_header.split(" ")[1]
+            
+            # Agora EXIGIMOS a verificação da assinatura com a chave pública e cravamos o RS256.
+            # Se um hacker alterar 1 bit do token, a biblioteca rejeita na hora.
+            payload = jwt.decode(token, sec.jwt_pub_pem, algorithms=["RS256"])
+            
+            jti = payload.get("jti")
+            # Aqui entraria o código de inserir o `jti` no banco de dados (Tabela DenylistToken)
+            
+        except jwt.ExpiredSignatureError:
+            pass # Se o token já expirou, a segurança já está garantida
+        except jwt.InvalidTokenError:
+            raise HTTPException(status_code=401, detail={"code": "AUTH_005", "message": "Token fraudulento ou adulterado."})
+            
+    # Remove o Refresh Token do navegador do usuário
+    response.delete_cookie("refresh_token")
     return {"message": "Logout seguro concluído"}
