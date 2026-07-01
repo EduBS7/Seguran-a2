@@ -17,6 +17,8 @@ class User(Base):
     is_totp_enabled = Column(Boolean, default=False)
     totp_secret = Column(String)
     backup_codes = Column(Text) #defesa:REQ-14.hashes dos codigos de backup
+    failed_login_attempts = Column(Integer, default=0)
+    locked_until = Column(DateTime, nullable=True)
 
 class WebAuthnPasskey(Base):
     __tablename__ = "webauthn_passkeys"

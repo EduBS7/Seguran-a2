@@ -4,6 +4,9 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from routers.auth import limiter # Importa o limitador do auth.py
 
 # 1. Carrega as variáveis do .env ANTES de qualquer outra coisa
 load_dotenv()
@@ -56,3 +59,7 @@ async def global_exception_handler(request: Request, exc: Exception):
             "timestamp": datetime.utcnow().isoformat()
         }
     )
+app = FastAPI(title="Sistema de Assinaturas", version="1.0", docs_url="/api/v1/docs")
+# Registra o Rate Limiter na aplicação
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)

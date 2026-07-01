@@ -1,20 +1,23 @@
+import os
 import time
-import uuid
-import pyotp
 import jwt
+import pyotp
+import hashlib
 from datetime import datetime, timedelta
 from passlib.hash import argon2
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives import serialization
-from passlib.hash import argon2
-import argon2 as argon2_lib
-import hashlib
 from uuid7 import uuid7
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import serialization, hashes
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from cryptography.fernet import Fernet
 
 class SecurityEngine:
     def __init__(self):
+        # Defesa: REQ-02. Configuração do Argon2id (OWASP: memory=64MB, iterations=3, parallelism=4)
         self.ph = argon2.using(time_cost=3, memory_cost=65536, parallelism=4, type="ID")
         
+        # Par de chaves RSA do SISTEMA para assinar e validar os tokens JWT
         self.jwt_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.jwt_pub = self.jwt_priv.public_key()
         
@@ -24,48 +27,90 @@ class SecurityEngine:
             encryption_algorithm=serialization.NoEncryption()
         )
         
-        # DEFESA: Agora exportamos a chave pública para poder VERIFICAR o token depois
         self.jwt_pub_pem = self.jwt_pub.public_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PublicFormat.SubjectPublicKeyInfo
         )
+
+    # ==========================================
+    # GESTÃO DE SENHAS
+    # ==========================================
     def hash_password(self, pwd: str) -> str:
-        #defesa:REQ-01.se tiver menos de 12 chars ou faltar simbolo, a API vai barrar antes de chegar aqui
         return self.ph.hash(pwd)
 
     def verify_password(self, pwd: str, hash_pwd: str) -> bool:
-        try: return self.ph.verify(pwd, hash_pwd)
-        except: return False
+        try: 
+            return self.ph.verify(pwd, hash_pwd)
+        except: 
+            return False
 
+    # ==========================================
+    # GESTÃO DE 2FA (TOTP)
+    # ==========================================
     def generate_totp_secret(self) -> str:
-        #defesa:REQ-12.gera segredo d 160 bits (32 chars base32) pro 2FA
+        # Defesa: REQ-12. Gera segredo de 160 bits (32 chars base32)
         return pyotp.random_base32(length=32)
 
     def verify_totp(self, secret: str, code: str) -> bool:
-        #defesa:REQ-11.valida a janla d 30s atual e +- 1 janela p compensar delay do telemovel
+        # Defesa: REQ-11. Valida a janela de 30s atual e +- 1 janela
         totp = pyotp.TOTP(secret)
         return totp.verify(code, valid_window=1)
 
-    def generate_user_rsa_keys(self):
-        #defesa:REQ-45.gera par rsa2048 no momento q o utilizador cria a conta p ele assinar pdfs
+    # ==========================================
+    # CRIPTOGRAFIA DE PDF E ASSINATURAS
+    # ==========================================
+    def encrypt_private_key(self, priv_pem_str: str) -> str:
+        # Defesa: REQ-45. Encripta a chave com a Master Key do sistema
+        master_key = os.getenv("MASTER_KEY")
+        if not master_key: 
+            raise ValueError("ERRO CRÍTICO: MASTER_KEY ausente no .env")
+        f = Fernet(master_key.encode('utf-8'))
+        return f.encrypt(priv_pem_str.encode('utf-8')).decode('utf-8')
+
+    def decrypt_private_key(self, encrypted_priv_pem_str: str) -> str:
+        master_key = os.getenv("MASTER_KEY")
+        if not master_key: 
+            raise ValueError("ERRO CRÍTICO: MASTER_KEY ausente no .env")
+        f = Fernet(master_key.encode('utf-8'))
+        return f.decrypt(encrypted_priv_pem_str.encode('utf-8')).decode('utf-8')
+
+    def generate_user_rsa_keys(self, user_name: str):
+        # Defesa: REQ-45. Gera par RSA-2048
         priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         pub = priv.public_key()
-        priv_pem = priv.private_bytes(encoding=serialization.Encoding.PEM, format=serialization.PrivateFormat.PKCS8, encryption_algorithm=serialization.NoEncryption())
-        pub_pem = pub.public_bytes(encoding=serialization.Encoding.PEM, format=serialization.PublicFormat.SubjectPublicKeyInfo)
-        return priv_pem.decode('utf-8'), pub_pem.decode('utf-8')
+        
+        # Gera um certificado X.509 autoassinado na hora (Necessário para o PyHanko assinar PDFs)
+        subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, user_name)])
+        cert = x509.CertificateBuilder().subject_name(subject).issuer_name(issuer)\
+            .public_key(pub).serial_number(x509.random_serial_number())\
+            .not_valid_before(datetime.utcnow())\
+            .not_valid_after(datetime.utcnow() + timedelta(days=3650))\
+            .sign(priv, hashes.SHA256())
 
+        priv_pem = priv.private_bytes(
+            encoding=serialization.Encoding.PEM, 
+            format=serialization.PrivateFormat.PKCS8, 
+            encryption_algorithm=serialization.NoEncryption()
+        )
+        cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+
+        # Retorna a chave privada já encriptada e o certificado público em PEM
+        return self.encrypt_private_key(priv_pem.decode('utf-8')), cert_pem.decode('utf-8')
+
+    # ==========================================
+    # GESTÃO DE TOKENS JWT E SESSÕES
+    # ==========================================
     def generate_access_token(self, user_id: str, ip: str, ua: str, session_id: str) -> tuple:
-        # defesa:REQ-18. tempo de vida curto e engessado em 15mins
+        # Defesa: REQ-18. Tempo de vida curto (15mins)
         exp = datetime.utcnow() + timedelta(minutes=15)
         
-        # defesa:REQ-19. Usando UUID v7 ordenável no lugar do v4
+        # Gera o ID único do token (JTI) com UUIDv7 (Ordenável)
         jti = str(uuid7())
         
-        # defesa:REQ-26 e REQ-27. Mascarando os dados da rede e do cliente
+        # Defesa: REQ-26 e REQ-27. Hashes para ancorar o token à rede e dispositivo
         ip_hash = hashlib.sha256(ip.encode('utf-8')).hexdigest()
         ua_hash = hashlib.sha256(ua.encode('utf-8')).hexdigest()
         
-        # defesa:REQ-24,REQ-25,REQ-26,REQ-27,REQ-28. claims q travam o token no contexto
         payload = {
             "sub": str(user_id), 
             "jti": jti, 
@@ -76,11 +121,11 @@ class SecurityEngine:
             "session_id": session_id
         }
         
-        # defesa:REQ-17. usa RS256 obrigatoriamente
+        # Defesa: REQ-17. Assinatura RS256
         token = jwt.encode(payload, self.jwt_priv_pem, algorithm="RS256")
         
         return token, jti
 
     def generate_refresh_token(self) -> str:
-        #defesa:REQ-19.gera um UUID opaco q vale p 7 dias. n tem payload
-        return str(uuid.uuid4())
+        # Defesa: REQ-19. Gera um UUID opaco v7 (ordenável) para a sessão longa
+        return str(uuid7())
